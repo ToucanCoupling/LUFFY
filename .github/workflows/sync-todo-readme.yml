@@ -17,6 +17,7 @@ jobs:
           fetch-depth: 0
 
       - name: Sync Complete TODO List
+        shell: bash
         run: |
           python - <<'PY'
           import re
@@ -24,72 +25,51 @@ jobs:
           from pathlib import Path
 
           root = Path.cwd()
-          readme = root / "README.md"
-          text = readme.read_text(encoding="utf-8")
-
+          readme_path = root / "README.md"
           heading = "### 📝 Complete TODO List"
-          if heading not in text:
-              raise SystemExit("Required TODO heading was not found")
 
-          lines = text.splitlines(keepends=True)
-          heading_index = next(i for i, line in enumerate(lines) if line.strip() == heading)
+          def git(*args):
+              proc = subprocess.run(
+                  ["git", *args], cwd=root, text=True, capture_output=True
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(proc.stderr)
+              return proc.stdout
+
+          # Use the complete README on main as the formatting/content baseline.
+          baseline = git("show", "origin/main:README.md")
+          baseline_lines = baseline.splitlines(keepends=True)
+          heading_index = next(
+              i for i, line in enumerate(baseline_lines) if line.strip() == heading
+          )
           next_heading_index = next(
-              i for i in range(heading_index + 1, len(lines))
-              if lines[i].startswith("## ")
+              i
+              for i in range(heading_index + 1, len(baseline_lines))
+              if baseline_lines[i].startswith("## ")
           )
 
           item_re = re.compile(
               r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<message>.*)$"
           )
-
           existing_items = []
-          for raw_line in lines[heading_index + 1:next_heading_index]:
+          for raw_line in baseline_lines[heading_index + 1:next_heading_index]:
               item = raw_line.rstrip("\r\n")
               if item_re.match(item):
                   existing_items.append(item)
 
-          def git_diff(*refs):
-              proc = subprocess.run(
-                  ["git", "diff", "--name-only", *refs],
-                  cwd=root,
-                  text=True,
-                  capture_output=True,
-              )
-              if proc.returncode != 0:
-                  raise RuntimeError(proc.stderr)
-              return proc.stdout
-
-          changed_raw = ""
-          try:
-              changed_raw = git_diff("origin/main...HEAD")
-          except Exception as exc:
-              print("origin/main diff failed, trying known main SHA:", exc)
-              try:
-                  changed_raw = git_diff(
-                      "266cbc22215201a93c02e37200fe32be98a9e931", "HEAD"
-                  )
-              except Exception as exc2:
-                  print("Known-SHA diff failed, using known dev changes:", exc2)
-                  changed_raw = (
-                      "luffy/deepscaler/utils.py\n"
-                      "luffy/verl/verl/protocol.py\n"
-                  )
-
+          changed_raw = git("diff", "--name-only", "origin/main...HEAD")
           changed_paths = {
               path.strip()
               for path in changed_raw.splitlines()
               if path.strip().endswith(".py")
           }
-          print("Changed Python files:", sorted(changed_paths))
 
-          # Search every Python file. The README baseline is preserved for files
-          # not changed by main...dev; scanned entries are used for changed files.
           todo_re = re.compile(r"#\s*TODO\b\s*:?\s*(.*)")
           scanned_items = {}
           python_files = sorted(root.rglob("*.py"))
           for path in python_files:
               rel_path = path.relative_to(root).as_posix()
-              if rel_path.startswith((".git/", ".github/")):
+              if rel_path.startswith(".git/"):
                   continue
               entries = []
               for lineno, source_line in enumerate(
@@ -103,12 +83,6 @@ jobs:
                       )
               if entries:
                   scanned_items[rel_path] = entries
-
-          print(
-              "Scanned Python files/items:",
-              len(python_files),
-              sum(len(values) for values in scanned_items.values()),
-          )
 
           kept_items = []
           for item in existing_items:
@@ -128,12 +102,27 @@ jobs:
               )
           )
 
-          output_lines = [lines[heading_index], "\n"]
+          # Preserve every baseline line before and after the TODO section.
+          output_lines = list(baseline_lines[:heading_index])
+          output_lines.append(baseline_lines[heading_index])
+          output_lines.append("\n")
           output_lines.extend(item + "\n" for item in all_items)
           output_lines.append("\n")
-          output_lines.extend(lines[next_heading_index:])
-          readme.write_text("".join(output_lines), encoding="utf-8")
+          output_lines.extend(baseline_lines[next_heading_index:])
+          readme_path.write_text("".join(output_lines), encoding="utf-8")
 
+          last_key = None
+          for item in all_items:
+              match = item_re.match(item)
+              assert match, item
+              key = (match.group("path"), int(match.group("line")))
+              assert last_key is None or last_key <= key, (last_key, key)
+              last_key = key
+
+          output = readme_path.read_text(encoding="utf-8")
+          print("Baseline lines:", len(baseline_lines))
+          print("Heading/next heading:", heading_index, next_heading_index)
+          print("Changed Python files:", sorted(changed_paths))
           print(
               "Existing/kept/replacement/total:",
               len(existing_items),
@@ -141,9 +130,10 @@ jobs:
               len(changed_items),
               len(all_items),
           )
-          for path in sorted(changed_paths):
-              print(f"--- {path}")
-              print("\n".join(scanned_items.get(path, [])))
+          print("First line:", output.splitlines()[0])
+          print("Has repository title:", "# LUFFY Development Repository" in output)
+          print("Has high-priority section:", "### 🔴 High Priority TODOs" in output)
+          print("Validation: OK")
           PY
 
       - name: Commit synchronized README
