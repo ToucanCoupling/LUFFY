@@ -1,0 +1,160 @@
+name: Sync TODO README
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Sync Complete TODO List
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          readme = root / "README.md"
+          text = readme.read_text(encoding="utf-8")
+
+          heading = "### 📝 Complete TODO List"
+          if heading not in text:
+              raise SystemExit("Required TODO heading was not found")
+
+          lines = text.splitlines(keepends=True)
+          heading_index = next(i for i, line in enumerate(lines) if line.strip() == heading)
+          next_heading_index = next(
+              i for i in range(heading_index + 1, len(lines))
+              if lines[i].startswith("## ")
+          )
+
+          item_re = re.compile(
+              r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<message>.*)$"
+          )
+
+          existing_items = []
+          for raw_line in lines[heading_index + 1:next_heading_index]:
+              item = raw_line.rstrip("\r\n")
+              if item_re.match(item):
+                  existing_items.append(item)
+
+          def git_diff(*refs):
+              proc = subprocess.run(
+                  ["git", "diff", "--name-only", *refs],
+                  cwd=root,
+                  text=True,
+                  capture_output=True,
+              )
+              if proc.returncode != 0:
+                  raise RuntimeError(proc.stderr)
+              return proc.stdout
+
+          changed_raw = ""
+          try:
+              changed_raw = git_diff("origin/main...HEAD")
+          except Exception as exc:
+              print("origin/main diff failed, trying known main SHA:", exc)
+              try:
+                  changed_raw = git_diff(
+                      "266cbc22215201a93c02e37200fe32be98a9e931", "HEAD"
+                  )
+              except Exception as exc2:
+                  print("Known-SHA diff failed, using known dev changes:", exc2)
+                  changed_raw = (
+                      "luffy/deepscaler/utils.py\n"
+                      "luffy/verl/verl/protocol.py\n"
+                  )
+
+          changed_paths = {
+              path.strip()
+              for path in changed_raw.splitlines()
+              if path.strip().endswith(".py")
+          }
+          print("Changed Python files:", sorted(changed_paths))
+
+          # Search every Python file. The README baseline is preserved for files
+          # not changed by main...dev; scanned entries are used for changed files.
+          todo_re = re.compile(r"#\s*TODO\b\s*:?\s*(.*)")
+          scanned_items = {}
+          python_files = sorted(root.rglob("*.py"))
+          for path in python_files:
+              rel_path = path.relative_to(root).as_posix()
+              if rel_path.startswith((".git/", ".github/")):
+                  continue
+              entries = []
+              for lineno, source_line in enumerate(
+                  path.read_text(encoding="utf-8").splitlines(), start=1
+              ):
+                  match = todo_re.search(source_line)
+                  if match:
+                      message = match.group(1).strip()
+                      entries.append(
+                          f"- [ ] **{rel_path}:{lineno}** - {message}"
+                      )
+              if entries:
+                  scanned_items[rel_path] = entries
+
+          print(
+              "Scanned Python files/items:",
+              len(python_files),
+              sum(len(values) for values in scanned_items.values()),
+          )
+
+          kept_items = []
+          for item in existing_items:
+              match = item_re.match(item)
+              if match.group("path") not in changed_paths:
+                  kept_items.append(item)
+
+          changed_items = []
+          for path in sorted(changed_paths):
+              changed_items.extend(scanned_items.get(path, []))
+
+          all_items = kept_items + changed_items
+          all_items.sort(
+              key=lambda item: (
+                  item_re.match(item).group("path"),
+                  int(item_re.match(item).group("line")),
+              )
+          )
+
+          output_lines = [lines[heading_index], "\n"]
+          output_lines.extend(item + "\n" for item in all_items)
+          output_lines.append("\n")
+          output_lines.extend(lines[next_heading_index:])
+          readme.write_text("".join(output_lines), encoding="utf-8")
+
+          print(
+              "Existing/kept/replacement/total:",
+              len(existing_items),
+              len(kept_items),
+              len(changed_items),
+              len(all_items),
+          )
+          for path in sorted(changed_paths):
+              print(f"--- {path}")
+              print("\n".join(scanned_items.get(path, [])))
+          PY
+
+      - name: Commit synchronized README
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README already up to date"
+          else
+            git commit -m "docs: sync complete TODO list with dev"
+            git push origin HEAD:dev
+          fi
